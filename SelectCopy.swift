@@ -28,10 +28,10 @@ func offersCopy(_ pid:pid_t)->Bool {
     }
     return false
 }
-func copyKeys()->[CGEvent]? {
+func copyKeys(_ letter:Int = kVK_ANSI_C)->[CGEvent]? {
     guard let source = CGEventSource(stateID:.combinedSessionState) else{return nil}
     var keys:[CGEvent] = []
-    for (code,down,command) in [(kVK_Command,true,true),(kVK_ANSI_C,true,true),(kVK_ANSI_C,false,true),(kVK_Command,false,false)] {
+    for (code,down,command) in [(kVK_Command,true,true),(letter,true,true),(letter,false,true),(kVK_Command,false,false)] {
         guard let key = CGEvent(keyboardEventSource:source,virtualKey:CGKeyCode(code),keyDown:down) else{return nil}
         if code == kVK_Command {key.type = .flagsChanged}
         key.flags = command ? .maskCommand : []
@@ -108,6 +108,60 @@ class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var enabled: Bool { !prefs.bool(forKey:"paused") }
     var trusted = false
     var monitor: Any?
+    var middleTap: CFMachPort?
+    var press: (CGEvent,NSRunningApplication)?
+    var middleEnabled:Bool {prefs.bool(forKey:"middlePaste")}
+    func installMiddle() {
+        guard middleEnabled, trusted, middleTap == nil else{return}
+        let mask = [CGEventType.otherMouseDown,.otherMouseDragged,.otherMouseUp].reduce(CGEventMask(0)){$0 | (1 << $1.rawValue)}
+        guard let tap = CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,eventsOfInterest:mask,callback:{ proxy,type,event,ptr in
+            guard let ptr else{return Unmanaged.passUnretained(event)}
+            return Unmanaged<Controller>.fromOpaque(ptr).takeUnretainedValue().middle(proxy,type,event)
+        },userInfo:Unmanaged.passUnretained(self).toOpaque()) else{return}
+        middleTap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(),CFMachPortCreateRunLoopSource(nil,tap,0),.commonModes)
+        CGEvent.tapEnable(tap:tap,enable:true)
+    }
+    func middle(_ proxy:CGEventTapProxy,_ type:CGEventType,_ event:CGEvent)->Unmanaged<CGEvent>? {
+        let pass = Unmanaged.passUnretained(event)
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            press = nil
+            if let tap = middleTap {CGEvent.tapEnable(tap:tap,enable:true)}
+            return pass
+        }
+        guard event.getIntegerValueField(.mouseEventButtonNumber)==2 else{return pass}
+        let plain = event.flags.intersection([.maskAlternate,.maskCommand,.maskControl,.maskShift]).isEmpty
+        if type == .otherMouseDown {
+            guard middleEnabled, enabled, plain, !tracking, !IsSecureEventInputEnabled(),
+                  let app = NSWorkspace.shared.frontmostApplication, app != .current,
+                  let id = app.bundleIdentifier,!exclusions.contains(id),let saved = event.copy() else{return pass}
+            press = (saved,app)
+            return nil
+        }
+        guard let (down,app) = press else{return pass}
+        if type == .otherMouseDragged && !moved(down.location,event.location) {return nil}
+        press = nil
+        guard type == .otherMouseUp,plain,!moved(down.location,event.location),app.isActive,
+              middleEnabled,enabled,!tracking,!IsSecureEventInputEnabled() else {
+            down.tapPostEvent(proxy)
+            return pass
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self,self.middleEnabled,self.enabled,!self.tracking,app.isActive,
+                  let id = app.bundleIdentifier,!self.exclusions.contains(id),
+                  fallbackAllowed(id,NSEvent.modifierFlags),!IsSecureEventInputEnabled(),
+                  CGPreflightPostEventAccess(),let keys = copyKeys(kVK_ANSI_V) else{return}
+            if case .secure = selection(app.processIdentifier) {return}
+            guard app.isActive,!IsSecureEventInputEnabled() else{return}
+            for key in keys {key.post(tap:.cghidEventTap)}
+        }
+        return nil
+    }
+    @objc func toggleMiddle(){
+        prefs.set(!middleEnabled,forKey:"middlePaste")
+        if !middleEnabled,let tap = middleTap {CFMachPortInvalidate(tap);middleTap=nil;press=nil}
+        installMiddle()
+    }
     var start = CGPoint.zero
     var pending: DispatchWorkItem?
     var target: NSRunningApplication?
@@ -123,6 +177,7 @@ class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func refresh() {
         trusted = AXIsProcessTrusted()
+        installMiddle()
         let symbol = !trusted ? "exclamationmark.triangle" : enabled ? "doc.on.doc" : "pause.circle"
         bar.button?.image = NSImage(systemSymbolName:symbol, accessibilityDescription:"SelectCopy")
         bar.button?.toolTip = "SelectCopy — " + (!trusted ? "Accessibility required" : enabled ? "Hold Option to skip" : "Paused")
@@ -207,7 +262,9 @@ class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item("SelectCopy").isEnabled = false
         if !trusted { item("Open Device Control Settings…",#selector(settings)) }
         item(enabled ? "Pause Auto-Copy" : "Resume Auto-Copy",#selector(toggle))
-        item("Hold ⌥ while selecting to skip")
+        item("Middle-Click Paste",#selector(toggleMiddle)).state = middleEnabled ? .on : .off
+        if middleEnabled && middleTap == nil {item("Mouse access unavailable • check permissions")}
+        item("Hold ⌥ to bypass copy or paste")
         if let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier {
             let name = app.localizedName ?? id
             item((exclusions.contains(id) ? "Allow " : "Exclude ") + name,#selector(exclude(_:))).representedObject = id
@@ -254,6 +311,8 @@ class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
 if CommandLine.arguments.contains("--test") {
     precondition(fallbackAllowed("com.openai.codex",[]) && fallbackAllowed("com.meta.endo",[]))
     precondition(fallbackAllowed("com.apple.Safari",[]) && !fallbackAllowed("example",[],["example"]) && !fallbackAllowed("com.openai.codex",.option))
+    let paste = copyKeys(kVK_ANSI_V)!
+    precondition(paste.map{$0.getIntegerValueField(.keyboardEventKeycode)} == [55,9,9,55])
     let k = copyKeys()!
     precondition(k.map{$0.type} == [.flagsChanged,.keyDown,.keyUp,.flagsChanged])
     precondition(k.map{$0.getIntegerValueField(.keyboardEventKeycode)} == [55,8,8,55])
